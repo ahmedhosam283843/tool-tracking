@@ -244,4 +244,7 @@ dmypy.json
 # pytype static type analyzer
 .pytype/
 
+# data files
+tool-tracking-data
+
 # End of https://www.toptal.com/developers/gitignore/api/jupyternotebooks,pycharm,python
