@@ -4,7 +4,9 @@ Pipeline (per measurement):
     1. Load accelerometer (~102 Hz), gyroscope (~102 Hz) and magnetometer (~155 Hz).
     2. Upsample ACC and GYR onto the magnetometer timeline (linear interpolation);
        labels are carried over with nearest-neighbour interpolation.
-    3. Cut 0.2 s windows with 50 % overlap and assign one label per window.
+    3. Optionally add 13 MFCCs computed from the 8 kHz microphone signal, with the
+       hop length chosen so one MFCC frame lines up with one IMU sample.
+    4. Cut 0.2 s windows with 50 % overlap and assign one label per window.
 
 The train/test split is grouped by measurement, so windows from the same recording
 never appear in both sets. Labels are encoded to 0..K-1 here, once, so every
@@ -26,6 +28,8 @@ from seglearn.base import TS_Data
 from seglearn.pipe import Pype
 
 IMU_CHANNELS = [f"{s}_{a}" for s in ("ACC", "GYR", "MAG") for a in "xyz"]
+N_MFCC = 13
+MFCC_CHANNELS = [f"MFCC_{i}" for i in range(N_MFCC)]
 TRASH_LABEL = -1
 UNDEFINED_LABEL = 8
 
@@ -75,7 +79,19 @@ def _interp(src_time: np.ndarray, values: np.ndarray, target_time: np.ndarray, k
     return f(target_time)
 
 
-def load_recordings(data_dir: str | Path, tool: str = "electric_screwdriver"):
+def _mfcc_on_timeline(mic_ts: np.ndarray, target_time: np.ndarray, target_rate: float) -> np.ndarray:
+    """13 MFCCs from the microphone signal, aligned to ``target_time``. Returns (T, 13)."""
+    import librosa
+
+    audio_time, audio = mic_ts[:, 0], mic_ts[:, 1].astype(float)
+    audio_sr = int(round(1.0 / np.mean(np.diff(audio_time))))
+    hop = int(audio_sr / target_rate)
+    mfcc = librosa.feature.mfcc(y=audio, sr=audio_sr, n_mfcc=N_MFCC, n_fft=2048, hop_length=hop).T
+    mfcc_time = librosa.frames_to_time(np.arange(len(mfcc)), sr=audio_sr, hop_length=hop) + audio_time[0]
+    return _interp(mfcc_time, mfcc, target_time, kind="nearest")
+
+
+def load_recordings(data_dir: str | Path, tool: str = "electric_screwdriver", use_audio: bool = False):
     """Load and synchronise all measurements of ``tool``.
 
     Returns ``(recordings, class_map, channel_names)`` where ``class_map`` maps the
@@ -87,7 +103,13 @@ def load_recordings(data_dir: str | Path, tool: str = "electric_screwdriver"):
         return reader.query(query_type=Measurement).filter_by(Tool == tool, DataTypes == dtype).get()
 
     acc, gyr, mag = query(ACC), query(GYR), query(MAG)
-    ids = sorted(set(acc) & set(gyr) & set(mag))
+    sources = [acc, gyr, mag]
+    if use_audio:
+        from datatools import MIC
+
+        mic = query(MIC)
+        sources.append(mic)
+    ids = sorted(set.intersection(*(set(s.keys()) for s in sources)))
 
     recordings = []
     for mid in ids:
@@ -99,11 +121,15 @@ def load_recordings(data_dir: str | Path, tool: str = "electric_screwdriver"):
             _interp(gyr_ts[:, 0], gyr_ts[:, 1:], t, kind="linear"),
             mag_ts[:, 1:],
         ]
+        if use_audio:
+            rate = 1.0 / np.mean(np.diff(t))
+            parts.append(_mfcc_on_timeline(mic[mid].mic.ts, t, rate))
         labels = _interp(acc_ts[:, 0], acc[mid].acc.y, t, kind="nearest").astype(int)
         recordings.append(Recording(mid, np.concatenate(parts, axis=1), labels))
 
     class_map = {int(k): v for k, v in acc[ids[0]].classes.items()}
-    return recordings, class_map, list(IMU_CHANNELS)
+    channels = IMU_CHANNELS + (MFCC_CHANNELS if use_audio else [])
+    return recordings, class_map, channels
 
 
 def window_recordings(recordings, tool: str, window_length: float = 0.2, overlap: float = 0.5,
@@ -131,11 +157,11 @@ def window_recordings(recordings, tool: str, window_length: float = 0.2, overlap
     return Xt_f[:, :, 1:].astype(np.float32), y, np.asarray(Xc_f["id"]), sample_rate
 
 
-def prepare_dataset(data_dir: str | Path, tool: str = "electric_screwdriver",
+def prepare_dataset(data_dir: str | Path, tool: str = "electric_screwdriver", use_audio: bool = False,
                     window_length: float = 0.2, overlap: float = 0.5, drop_labels=(TRASH_LABEL,),
                     test_size: float = 0.25, val_size: float = 0.10, seed: int = 42) -> WindowedDataset:
     """Full pipeline: load -> window -> grouped split -> encode labels -> standardise."""
-    recordings, class_map, channels = load_recordings(data_dir, tool)
+    recordings, class_map, channels = load_recordings(data_dir, tool, use_audio)
     X, y, groups, sr = window_recordings(recordings, tool, window_length, overlap, drop_labels)
 
     # Test split by measurement (no leakage between recordings); validation split stratified.
